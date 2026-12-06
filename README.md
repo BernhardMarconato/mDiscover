@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="https://apps.microsoft.com/detail/9N5LVZJM2ZWN"><img src="https://img.shields.io/badge/Microsoft_Store-mDiscover-0078D4?logo=windows&logoColor=white" alt="Microsoft Store" /></a>
-  <img src="https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet&logoColor=white" alt=".NET 10" />
+  <img src="https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet&logoColor=white" alt=".NET 11" />
   <img src="https://img.shields.io/badge/WinUI-3-0078D4?logo=windows11&logoColor=white" alt="WinUI 3" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="MIT License" /></a>
 </p>
@@ -83,7 +83,7 @@ winget install --exact --id 9N5LVZJM2ZWN --source msstore
 
 ### Prerequisites
 - Windows 10 (version 19041 or newer) or Windows 11
-- .NET 10 SDK
+- .NET 11 SDK
 - Visual Studio 2026 with:
   - **.NET Desktop Development** workload
   - **Windows App SDK** component
