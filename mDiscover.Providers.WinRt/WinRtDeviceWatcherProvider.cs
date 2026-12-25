@@ -59,6 +59,7 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
     private DeviceWatcher? _watcher;
     private readonly ConcurrentDictionary<string, DiscoveredService> _discoveredServices = new(StringComparer.OrdinalIgnoreCase);
     private readonly Lock _lock = new();
+    private readonly SessionCancellation _session = new();
 
     private static readonly string[] _requestedProperties =
     [
@@ -94,6 +95,7 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
                 }
 
                 State = DiscoveryState.Discovering;
+                _session.StartNew();
 
                 var scanTypes = options.TargetServiceTypes != null && options.TargetServiceTypes.Count > 0
                     ? options.TargetServiceTypes
@@ -146,6 +148,10 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
     {
         try
         {
+            var sessionToken = _session.Token;
+            if (sessionToken.IsCancellationRequested)
+                return;
+
             var service = ParseDeviceInformation(info);
             if (service == null)
                 return;
@@ -155,7 +161,7 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
                 service.ServiceType, service.InstanceName, service.HostName, service.FormattedEndpoint);
 
             ServiceDiscovered?.Invoke(this, new ServiceDiscoveredEventArgs(service));
-            _ = Task.Run(() => ResolveIpAddressesAsync(service));
+            _ = Task.Run(() => ResolveIpAddressesAsync(service, sessionToken), sessionToken);
         }
         catch (Exception ex)
         {
@@ -167,6 +173,9 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
     {
         try
         {
+            if (_session.Token.IsCancellationRequested)
+                return;
+
             if (_discoveredServices.TryGetValue(update.Id, out var existing))
             {
                 UpdateServiceProperties(existing, update);
@@ -186,6 +195,9 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
     {
         try
         {
+            if (_session.Token.IsCancellationRequested)
+                return;
+
             if (_discoveredServices.TryRemove(update.Id, out var removed))
             {
                 removed.IsOnline = false;
@@ -340,8 +352,11 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
         }
     }
 
-    private async Task ResolveIpAddressesAsync(DiscoveredService service)
+    private async Task ResolveIpAddressesAsync(DiscoveredService service, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested)
+            return;
+
         if (string.IsNullOrWhiteSpace(service.HostName))
         {
             if (service.IPv4Addresses.Count == 0 && service.IPv6Addresses.Count == 0)
@@ -349,39 +364,34 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
                 service.ResolutionStatus = ResolutionStatus.Failed;
                 service.FailureReason = ResolutionFailureReason.NoHostName;
                 service.FailureDetails = null;
-                ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(service));
+                if (!ct.IsCancellationRequested)
+                {
+                    ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(service));
+                }
             }
             return;
         }
 
-        var result = await DnsHostResolver.ResolveHostAddressesAsync(service.HostName).ConfigureAwait(false);
-        foreach (var ip in result.IPv4Addresses)
+        HostResolutionResult result;
+        try
         {
-            if (!service.IPv4Addresses.Contains(ip))
-                service.IPv4Addresses.Add(ip);
+            result = await DnsHostResolver.ResolveHostAddressesAsync(service.HostName, ct).ConfigureAwait(false);
         }
-        foreach (var ip in result.IPv6Addresses)
+        catch (OperationCanceledException)
         {
-            if (!service.IPv6Addresses.Contains(ip))
-                service.IPv6Addresses.Add(ip);
+            return;
         }
 
-        if (service.IPv4Addresses.Count > 0 || service.IPv6Addresses.Count > 0)
-        {
-            service.ResolutionStatus = ResolutionStatus.Resolved;
-            service.FailureReason = ResolutionFailureReason.None;
-            service.FailureDetails = null;
-        }
-        else
-        {
-            service.ResolutionStatus = ResolutionStatus.Failed;
-            service.FailureReason = result.FailureReason != ResolutionFailureReason.None ? result.FailureReason : ResolutionFailureReason.NoAddressesFound;
-            service.FailureDetails = result.FailureDetails;
-        }
+        if (ct.IsCancellationRequested)
+            return;
 
-        ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(service));
+        service.ApplyResolutionResult(result);
+
+        if (!ct.IsCancellationRequested)
+        {
+            ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(service));
+        }
     }
-
 
     public async Task<DiscoveredService?> ResolveDetailsAsync(DiscoveredService service, CancellationToken ct = default)
     {
@@ -390,7 +400,7 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
         service.FailureDetails = null;
         ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(service));
 
-        await ResolveIpAddressesAsync(service);
+        await ResolveIpAddressesAsync(service, ct);
         return service;
     }
 
@@ -398,6 +408,7 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
     {
         lock (_lock)
         {
+            _session.Cancel();
             if (_watcher != null)
             {
                 try

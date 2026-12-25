@@ -1,33 +1,48 @@
 using System.Net;
 using System.Net.Sockets;
+using mDiscover.Core.Common;
 using mDiscover.Core.Extensions;
 using mDiscover.Core.Models;
 
 namespace mDiscover.Core.Services;
 
 /// <summary>
-/// Provides asynchronous DNS host resolution using BCL networking APIs with timeouts and typed failure reporting.
+/// Provides asynchronous DNS host resolution using BCL networking APIs with timeouts,
+/// in-flight request coalescing, concurrency throttling, and typed failure reporting.
 /// </summary>
 public static class DnsHostResolver
 {
+    private const int MaxConcurrentHostLookups = 16;
+
+    private static readonly SemaphoreSlim _lookupThrottle = new(MaxConcurrentHostLookups, MaxConcurrentHostLookups);
+    private static readonly SingleFlight<string, HostResolutionResult> _hostLookups = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>
     /// Asynchronously resolves IPv4 and IPv6 addresses for a target hostname.
+    /// Concurrent requests for the same hostname share a single in-flight lookup.
     /// </summary>
-    public static async Task<HostResolutionResult> ResolveHostAddressesAsync(string hostName, CancellationToken ct = default)
+    public static Task<HostResolutionResult> ResolveHostAddressesAsync(string hostName, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(hostName))
+        if (!DnsSdNameValidator.TryNormalizeHostName(hostName, out var cleanHost))
         {
-            return new HostResolutionResult([], [], ResolutionFailureReason.NoHostName, null);
+            return Task.FromResult(new HostResolutionResult([], [], ResolutionFailureReason.NoHostName, null));
         }
 
-        var cleanHost = hostName.Trim().TrimEnd('.');
-        var ipv4 = new List<IPAddress>();
-        var ipv6 = new List<IPAddress>();
+        return _hostLookups.RunAsync(
+            cleanHost,
+            () => ResolveHostAddressesCoreAsync(cleanHost),
+            ct);
+    }
 
+    private static async Task<HostResolutionResult> ResolveHostAddressesCoreAsync(string cleanHost)
+    {
+        await _lookupThrottle.WaitAsync().ConfigureAwait(false);
         try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(4));
+            var ipv4 = new List<IPAddress>();
+            var ipv6 = new List<IPAddress>();
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(4));
 
             var addresses = await Dns.GetHostAddressesAsync(cleanHost, cts.Token).ConfigureAwait(false);
             foreach (var addr in addresses)
@@ -52,13 +67,17 @@ public static class DnsHostResolver
 
             return new HostResolutionResult([], [], ResolutionFailureReason.NoAddressesFound, null);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
             return new HostResolutionResult([], [], ResolutionFailureReason.Timeout, null);
         }
         catch (Exception ex)
         {
             return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, ex.Message);
+        }
+        finally
+        {
+            _lookupThrottle.Release();
         }
     }
 }

@@ -116,5 +116,55 @@ public class DiscoveredServiceTests
 
         Assert.Equal("My Printer._ipp._tcp.local", service.FullServicePath);
     }
+
+    [Fact]
+    public void ApplyResolutionResult_MergesUniqueAddressesAndMarksResolved()
+    {
+        var existingIp = IPAddress.Parse("192.168.1.10");
+        var newIp = IPAddress.Parse("192.168.1.11");
+        var ipv6 = IPAddress.Parse("fe80::1");
+
+        var service = new DiscoveredService
+        {
+            Id = "test-apply-1",
+            InstanceName = "NAS",
+            ServiceType = "_smb._tcp",
+            Domain = "local",
+            ProviderId = "win32",
+            IPv4Addresses = [existingIp],
+            ResolutionStatus = ResolutionStatus.Resolving
+        };
+
+        var result = new HostResolutionResult(new[] { existingIp, newIp }, new[] { ipv6 }, ResolutionFailureReason.None, null, IsFallback: true);
+        service.ApplyResolutionResult(result, hadNativeAddresses: false);
+
+        Assert.Equal(ResolutionStatus.Resolved, service.ResolutionStatus);
+        Assert.Equal(ResolutionFailureReason.None, service.FailureReason);
+        Assert.Null(service.FailureDetails);
+        Assert.True(service.IsFallbackResolution);
+        Assert.Equal(2, service.IPv4Addresses.Count);
+        Assert.Single(service.IPv6Addresses);
+    }
+
+    [Fact]
+    public void ApplyResolutionResult_WithNoAddresses_MarksFailedWithReason()
+    {
+        var service = new DiscoveredService
+        {
+            Id = "test-apply-2",
+            InstanceName = "Offline Host",
+            ServiceType = "_http._tcp",
+            Domain = "local",
+            ProviderId = "winrt",
+            ResolutionStatus = ResolutionStatus.Resolving
+        };
+
+        var result = new HostResolutionResult(Array.Empty<IPAddress>(), Array.Empty<IPAddress>(), ResolutionFailureReason.Timeout, "Timed out");
+        service.ApplyResolutionResult(result);
+
+        Assert.Equal(ResolutionStatus.Failed, service.ResolutionStatus);
+        Assert.Equal(ResolutionFailureReason.Timeout, service.FailureReason);
+        Assert.Equal("Timed out", service.FailureDetails);
+    }
 }
 
