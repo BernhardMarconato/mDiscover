@@ -408,8 +408,8 @@ public class WinRtDeviceWatcherProvider(TimeProvider? timeProvider = null, ILogg
                     _watcher.EnumerationCompleted -= OnEnumerationCompleted;
                     _watcher.Stopped -= OnWatcherStopped;
 
-                    if (_watcher.Status == DeviceWatcherStatus.Started ||
-                        _watcher.Status == DeviceWatcherStatus.EnumerationCompleted)
+                    if (_watcher.Status is DeviceWatcherStatus.Started or
+                        DeviceWatcherStatus.EnumerationCompleted)
                     {
                         _watcher.Stop();
                     }
