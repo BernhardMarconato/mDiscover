@@ -13,6 +13,11 @@ namespace mDiscover.ViewModels.Services;
 /// </summary>
 public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
 {
+    /// <summary>
+    /// Interval at which discovery events are coalesced into a single UI-thread synchronization pass.
+    /// </summary>
+    public static readonly TimeSpan UiBatchInterval = TimeSpan.FromMilliseconds(200);
+
     private readonly IServiceDiscoveryEngine _engine;
     private readonly IDispatcherService _dispatcher;
     private readonly IClipboardService _clipboardService;
@@ -23,6 +28,9 @@ public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
     private readonly ITimer _uiUpdateTimer;
 
     private readonly ConcurrentDictionary<string, DiscoveredServiceViewModel> _servicesMap = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DiscoveredServiceViewModel> _pendingModelUpdates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DiscoveredServiceViewModel> _pendingLostUpdates = new(StringComparer.OrdinalIgnoreCase);
+    private int _isUiUpdateScheduled;
 
     // Last filter state cached for automatic background re-filtering on discovery events
     private string? _currentSearchText;
@@ -73,11 +81,8 @@ public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
         _uiUpdateTimer = _timeProvider.CreateTimer(
             _ =>
             {
-                _dispatcher.Enqueue(() =>
-                {
-                    ApplyFiltersAndSync();
-                    UpdateStats();
-                });
+                Interlocked.Exchange(ref _isUiUpdateScheduled, 0);
+                _dispatcher.Enqueue(FlushPendingUiUpdates);
             },
             null,
             Timeout.InfiniteTimeSpan,
@@ -123,6 +128,10 @@ public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
     /// </summary>
     public void Clear()
     {
+        _uiUpdateTimer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        Interlocked.Exchange(ref _isUiUpdateScheduled, 0);
+        _pendingModelUpdates.Clear();
+        _pendingLostUpdates.Clear();
         _servicesMap.Clear();
         FilteredServices.Clear();
         GroupedServices.Clear();
@@ -144,7 +153,7 @@ public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
         _logger.LogDebug("Service updated: {Id} ({Type})", e.Service.Id, e.Service.ServiceType);
         if (_servicesMap.TryGetValue(e.Service.Id, out var existing))
         {
-            _dispatcher.Enqueue(() => existing.UpdateFromModel());
+            _pendingModelUpdates[e.Service.Id] = existing;
         }
         else
         {
@@ -159,14 +168,39 @@ public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
         _logger.LogInformation("Service lost: {Id}", e.ServiceId);
         if (_servicesMap.TryGetValue(e.ServiceId, out var vm))
         {
-            _dispatcher.Enqueue(() => vm.IsOnline = false);
+            _pendingLostUpdates[e.ServiceId] = vm;
             ScheduleUiUpdate();
         }
     }
 
     private void ScheduleUiUpdate()
     {
-        _uiUpdateTimer.Change(TimeSpan.FromMilliseconds(50), Timeout.InfiniteTimeSpan);
+        if (Interlocked.CompareExchange(ref _isUiUpdateScheduled, 1, 0) == 0)
+        {
+            _uiUpdateTimer.Change(UiBatchInterval, Timeout.InfiniteTimeSpan);
+        }
+    }
+
+    private void FlushPendingUiUpdates()
+    {
+        foreach (var key in _pendingModelUpdates.Keys)
+        {
+            if (_pendingModelUpdates.TryRemove(key, out var vm))
+            {
+                vm.UpdateFromModel();
+            }
+        }
+
+        foreach (var key in _pendingLostUpdates.Keys)
+        {
+            if (_pendingLostUpdates.TryRemove(key, out var vm))
+            {
+                vm.IsOnline = false;
+            }
+        }
+
+        ApplyFiltersAndSync();
+        UpdateStats();
     }
 
     private void ApplyFiltersAndSync()
@@ -194,15 +228,26 @@ public partial class DiscoveredServiceRegistry : ObservableObject, IDisposable
 
     private void UpdateStats()
     {
-        var servicesCount = _servicesMap.Values.Count(s => s.IsOnline);
-        var typesCount = _servicesMap.Values.Where(s => s.IsOnline).Select(s => s.ServiceType).Distinct(StringComparer.OrdinalIgnoreCase).Count();
-        var hostsCount = _servicesMap.Values.Where(s => s.IsOnline).Select(s => s.PrimaryIp).Distinct(StringComparer.OrdinalIgnoreCase).Count();
+        var servicesCount = 0;
+        var distinctTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var distinctHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var distinctCategories = new HashSet<ServiceCategory>();
 
-        Stats = new DiscoveryStats(servicesCount, typesCount, hostsCount);
+        foreach (var s in _servicesMap.Values)
+        {
+            distinctCategories.Add(s.Category);
 
-        var cats = _servicesMap.Values
-            .Select(s => s.Category)
-            .Distinct()
+            if (s.IsOnline)
+            {
+                servicesCount++;
+                distinctTypes.Add(s.ServiceType);
+                distinctHosts.Add(s.PrimaryIp);
+            }
+        }
+
+        Stats = new DiscoveryStats(servicesCount, distinctTypes.Count, distinctHosts.Count);
+
+        var cats = distinctCategories
             .OrderBy(c => c.ToString())
             .ToList();
 

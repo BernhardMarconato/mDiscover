@@ -90,7 +90,7 @@ public class MainViewModelTests
         _engine.ServiceDiscovered += Raise.Event<EventHandler<IDnsSdDiscoveryProvider, ServiceDiscoveredEventArgs>>(_provider, new ServiceDiscoveredEventArgs(service));
 
         // Advance fake time to trigger the 50ms debounced UI update deterministically
-        _timeProvider.Advance(TimeSpan.FromMilliseconds(50));
+        _timeProvider.Advance(DiscoveredServiceRegistry.UiBatchInterval);
 
         Assert.Equal(1, vm.Stats.ServicesCount);
         Assert.Single(vm.FilteredServices);
@@ -126,7 +126,7 @@ public class MainViewModelTests
         _engine.ServiceDiscovered += Raise.Event<EventHandler<IDnsSdDiscoveryProvider, ServiceDiscoveredEventArgs>>(_provider, new ServiceDiscoveredEventArgs(service2));
 
         // Advance fake time to trigger debounced sync
-        _timeProvider.Advance(TimeSpan.FromMilliseconds(50));
+        _timeProvider.Advance(DiscoveredServiceRegistry.UiBatchInterval);
 
         Assert.Equal(2, vm.FilteredServices.Count);
 
@@ -157,7 +157,7 @@ public class MainViewModelTests
 
         _engine.ServiceDiscovered += Raise.Event<EventHandler<IDnsSdDiscoveryProvider, ServiceDiscoveredEventArgs>>(_provider, new ServiceDiscoveredEventArgs(service));
 
-        _timeProvider.Advance(TimeSpan.FromMilliseconds(50));
+        _timeProvider.Advance(DiscoveredServiceRegistry.UiBatchInterval);
 
         var target = vm.FilteredServices[0];
         vm.SelectedService = target;
@@ -292,6 +292,59 @@ public class MainViewModelTests
 
         Assert.Equal(string.Empty, vm.SearchText);
         Assert.Null(vm.SelectedCategory);
+    }
+
+    [Fact]
+    public void LargeNetworkDiscovery_Batches2000DiscoveriesAndUpdatesIntoSingleUiDispatch()
+    {
+        var vm = CreateViewModel();
+        const int serviceCount = 2000;
+
+        for (var i = 0; i < serviceCount; i++)
+        {
+            var hostIndex = i / 4;
+            var ip = IPAddress.Parse($"10.0.{hostIndex / 256}.{hostIndex % 256}");
+            var service = new DiscoveredService
+            {
+                Id = $"srv-{i}",
+                InstanceName = $"Device {i:D4}",
+                ServiceType = (i % 4) switch
+                {
+                    0 => "_http._tcp",
+                    1 => "_ipp._tcp",
+                    2 => "_airplay._tcp",
+                    _ => "_ssh._tcp"
+                },
+                Domain = "local",
+                HostName = $"host-{hostIndex:D3}.local",
+                Port = 8000 + (i % 100),
+                ProviderId = "win32"
+            };
+
+            _engine.ServiceDiscovered += Raise.Event<EventHandler<IDnsSdDiscoveryProvider, ServiceDiscoveredEventArgs>>(
+                _provider,
+                new ServiceDiscoveredEventArgs(service));
+
+            // Simulate immediate resolution update within the same batch window
+            service.IPv4Addresses.Add(ip);
+            service.ResolutionStatus = ResolutionStatus.Resolved;
+            _engine.ServiceUpdated += Raise.Event<EventHandler<IDnsSdDiscoveryProvider, ServiceUpdatedEventArgs>>(
+                _provider,
+                new ServiceUpdatedEventArgs(service));
+        }
+
+        // No UI dispatch should have occurred before the 200ms batch window elapses
+        _dispatcher.DidNotReceive().Enqueue(Arg.Any<Action>());
+
+        _timeProvider.Advance(DiscoveredServiceRegistry.UiBatchInterval);
+
+        // All 2,000 discoveries + 2,000 updates must coalesce into exactly 1 UI dispatch
+        _dispatcher.Received(1).Enqueue(Arg.Any<Action>());
+        Assert.Equal(serviceCount, vm.FilteredServices.Count);
+        Assert.Equal(serviceCount, vm.Stats.ServicesCount);
+        Assert.Equal(4, vm.Stats.TypesCount);
+        Assert.Equal(500, vm.Stats.HostsCount);
+        Assert.Equal(500, vm.GroupedServices.Count);
     }
 }
 

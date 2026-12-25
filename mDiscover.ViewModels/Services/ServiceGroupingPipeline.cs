@@ -139,45 +139,73 @@ public static class ServiceGroupingPipeline
             }
         }
 
+        // Track remaining group keys for O(1) membership checks
+        var existingGroupKeys = new HashSet<string>(targetGroups.Count, StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < targetGroups.Count; i++)
+        {
+            existingGroupKeys.Add(targetGroups[i].Key);
+        }
+
         // Add or sync groups in order with minimal delta mutations
         for (var i = 0; i < targetGroupSpecs.Count; i++)
         {
             var spec = targetGroupSpecs[i];
             var orderedItems = spec.Order(comparer).ToList();
 
-            var existingIndex = -1;
-            for (var j = 0; j < targetGroups.Count; j++)
-            {
-                if (targetGroups[j].Mode == groupingMode && targetGroups[j].Key.Equals(spec.Key, StringComparison.OrdinalIgnoreCase))
-                {
-                    existingIndex = j;
-                    break;
-                }
-            }
-
             ServiceGroupViewModel group;
-            if (existingIndex == -1)
+            if (!existingGroupKeys.Contains(spec.Key))
             {
                 group = new ServiceGroupViewModel(spec.Key, groupingMode);
                 group.Services.SyncTo(orderedItems);
                 group.UpdateHeaderInfo();
                 targetGroups.Insert(i, group);
+                existingGroupKeys.Add(spec.Key);
             }
             else
             {
-                group = targetGroups[existingIndex];
-                if (existingIndex != i)
+                var existingIndex = -1;
+                if (i < targetGroups.Count &&
+                    targetGroups[i].Mode == groupingMode &&
+                    targetGroups[i].Key.Equals(spec.Key, StringComparison.OrdinalIgnoreCase))
                 {
-                    targetGroups.Move(existingIndex, i);
-                }
-
-                if (group.Services.SyncTo(orderedItems))
-                {
-                    group.NotifyCountChanged();
+                    existingIndex = i;
                 }
                 else
                 {
+                    for (var j = i + 1; j < targetGroups.Count; j++)
+                    {
+                        if (targetGroups[j].Mode == groupingMode &&
+                            targetGroups[j].Key.Equals(spec.Key, StringComparison.OrdinalIgnoreCase))
+                        {
+                            existingIndex = j;
+                            break;
+                        }
+                    }
+                }
+
+                if (existingIndex == -1)
+                {
+                    group = new ServiceGroupViewModel(spec.Key, groupingMode);
+                    group.Services.SyncTo(orderedItems);
                     group.UpdateHeaderInfo();
+                    targetGroups.Insert(i, group);
+                }
+                else
+                {
+                    group = targetGroups[existingIndex];
+                    if (existingIndex != i)
+                    {
+                        targetGroups.Move(existingIndex, i);
+                    }
+
+                    if (group.Services.SyncTo(orderedItems))
+                    {
+                        group.NotifyCountChanged();
+                    }
+                    else
+                    {
+                        group.UpdateHeaderInfo();
+                    }
                 }
             }
         }

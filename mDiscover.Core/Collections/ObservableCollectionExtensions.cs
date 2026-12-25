@@ -41,6 +41,20 @@ public static class ObservableCollectionExtensions
                     return false;
             }
 
+            // Fast path when current collection is empty
+            if (current.Count == 0)
+            {
+                if (desired.Count == 0)
+                    return false;
+
+                for (var i = 0; i < desired.Count; i++)
+                {
+                    current.Add(desired[i]);
+                }
+
+                return true;
+            }
+
             // Step 1: Remove items that no longer exist in the desired list
             var desiredSet = new HashSet<T>(desired, equalityComparer);
             for (var i = current.Count - 1; i >= 0; i--)
@@ -52,14 +66,32 @@ public static class ObservableCollectionExtensions
                 }
             }
 
+            // Track remaining items in O(1) so new insertions skip linear scans completely
+            var currentSet = new HashSet<T>(current, equalityComparer);
+
             // Step 2: Insert or reposition items to match desired list
             for (var targetIndex = 0; targetIndex < desired.Count; targetIndex++)
             {
                 var item = desired[targetIndex];
 
-                // Find item in current collection at or after targetIndex
+                if (!currentSet.Contains(item))
+                {
+                    // New item: Insert at exact target index (triggers Add event)
+                    current.Insert(targetIndex, item);
+                    currentSet.Add(item);
+                    modified = true;
+                    continue;
+                }
+
+                // O(1) fast path when item is already in its target position
+                if (targetIndex < current.Count && equalityComparer.Equals(current[targetIndex], item))
+                {
+                    continue;
+                }
+
+                // Existing item moved: find it after targetIndex (indices < targetIndex are already matched)
                 var currentIndex = -1;
-                for (var j = 0; j < current.Count; j++)
+                for (var j = targetIndex + 1; j < current.Count; j++)
                 {
                     if (equalityComparer.Equals(current[j], item))
                     {
@@ -68,19 +100,11 @@ public static class ObservableCollectionExtensions
                     }
                 }
 
-                if (currentIndex == -1)
+                if (currentIndex != -1)
                 {
-                    // New item: Insert at exact target index (triggers Add event)
-                    current.Insert(targetIndex, item);
-                    modified = true;
-                }
-                else if (currentIndex != targetIndex)
-                {
-                    // Existing item moved: Move to target index (triggers Move event)
                     current.Move(currentIndex, targetIndex);
                     modified = true;
                 }
-                // else currentIndex == targetIndex: item is already in place, zero mutation
             }
 
             return modified;

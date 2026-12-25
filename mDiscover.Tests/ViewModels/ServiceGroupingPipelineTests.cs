@@ -137,4 +137,63 @@ public class ServiceGroupingPipelineTests
         Assert.NotNull(host1);
         Assert.Equal(2, host1.Count);
     }
+
+    [Fact]
+    public void SyncCollections_With2000Services_HandlesGroupingAndResortingAccurately()
+    {
+        const int serviceCount = 2000;
+        var services = new List<DiscoveredServiceViewModel>(serviceCount);
+        for (var i = 0; i < serviceCount; i++)
+        {
+            var hostIndex = i / 4;
+            var ip = $"10.1.{hostIndex / 256}.{hostIndex % 256}";
+            var type = (i % 4) switch
+            {
+                0 => "_http._tcp",
+                1 => "_ipp._tcp",
+                2 => "_airplay._tcp",
+                _ => "_ssh._tcp"
+            };
+            services.Add(CreateService($"id-{i}", $"Service {i:D4}", type, ip, port: 1000 + i));
+        }
+
+        var targetGroups = new ObservableCollection<ServiceGroupViewModel>();
+        var targetFiltered = new ObservableCollection<DiscoveredServiceViewModel>();
+
+        // Initial sync grouped by host
+        ServiceGroupingPipeline.SyncCollections(
+            targetGroups,
+            targetFiltered,
+            services,
+            GroupingMode.ByHost,
+            ServiceSortMode.Name,
+            false);
+
+        Assert.Equal(500, targetGroups.Count);
+        Assert.Equal(serviceCount, targetFiltered.Count);
+
+        // Re-sync descending by name
+        ServiceGroupingPipeline.SyncCollections(
+            targetGroups,
+            targetFiltered,
+            services,
+            GroupingMode.ByHost,
+            ServiceSortMode.Name,
+            true);
+
+        Assert.Equal(500, targetGroups.Count);
+        Assert.Equal($"Service {serviceCount - 1:D4}", targetFiltered[0].InstanceName);
+
+        // Switch grouping mode to ByServiceType
+        ServiceGroupingPipeline.SyncCollections(
+            targetGroups,
+            targetFiltered,
+            services,
+            GroupingMode.ByServiceType,
+            ServiceSortMode.Name,
+            false);
+
+        Assert.Equal(4, targetGroups.Count);
+        Assert.All(targetGroups, g => Assert.Equal(500, g.Count));
+    }
 }
