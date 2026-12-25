@@ -32,6 +32,10 @@ jobs:
       - name: Restore dependencies
         run: dotnet restore mDiscover.slnx -p:Platform=${{ matrix.platform }} -p:Configuration=${{ matrix.configuration }}
 
+      - name: Verify whitespace formatting
+        if: matrix.platform == 'x64'
+        run: dotnet format whitespace --folder --verify-no-changes
+
       - name: Run unit tests
         if: matrix.platform == 'x64'
         run: dotnet test mDiscover.Tests/mDiscover.Tests.csproj -c ${{ matrix.configuration }} -p:Platform=x64
