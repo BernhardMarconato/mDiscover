@@ -1,8 +1,8 @@
 using System.Collections.Concurrent;
-using System.ComponentModel;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using mDiscover.Core.Common;
 using mDiscover.Core.Extensions;
 using mDiscover.Core.Helpers;
 using mDiscover.Core.Interfaces;
@@ -23,6 +23,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 {
     public bool SupportsWildcardDiscovery => true;
 
+    private const int MaxConcurrentResolves = 16;
     private static readonly TimeSpan _resolveTimeout = TimeSpan.FromSeconds(8);
     private readonly TimeProvider _timeProvider;
     private static ILogger<Win32DnsSdProvider> _logger = NullLogger<Win32DnsSdProvider>.Instance;
@@ -57,8 +58,30 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
     private readonly ConcurrentDictionary<string, nint> _activeResolveCancels = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _resolveTimeouts = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte> _discoveredTypes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentQueue<string> _pendingResolves = new();
+    private readonly ConcurrentDictionary<string, byte> _queuedOrActiveResolves = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly Lock _lock = new();
+    private readonly Lock _resolveQueueLock = new();
+    private CancellationTokenSource? _sessionCts;
+
+    private CancellationToken GetSessionToken()
+    {
+        var cts = Volatile.Read(ref _sessionCts);
+        if (cts == null)
+        {
+            return new CancellationToken(canceled: true);
+        }
+
+        try
+        {
+            return cts.Token;
+        }
+        catch (ObjectDisposedException)
+        {
+            return new CancellationToken(canceled: true);
+        }
+    }
 
     public Win32DnsSdProvider(TimeProvider? timeProvider = null, ILogger<Win32DnsSdProvider>? logger = null)
     {
@@ -78,6 +101,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 _currentInstance = this;
                 _discoveredServices.Clear();
                 _discoveredTypes.Clear();
+                Volatile.Write(ref _sessionCts, new CancellationTokenSource());
                 State = DiscoveryState.Discovering;
 
                 if (options.TargetServiceTypes != null && options.TargetServiceTypes.Count > 0)
@@ -85,7 +109,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                     _logger.LogInformation("Starting Win32 DNS-SD discovery with {Count} targeted service types (InterfaceIndex=0)", options.TargetServiceTypes.Count);
                     foreach (var serviceType in options.TargetServiceTypes)
                     {
-                        BrowseServiceType(serviceType);
+                        BrowseServiceType(serviceType, isPrimaryBrowse: true);
                     }
                 }
                 else if (options.Mode == DiscoveryMode.Hybrid)
@@ -95,9 +119,10 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
                     foreach (var commonType in WellKnownServiceCatalog.CommonScanTypes)
                     {
-                        if (_discoveredTypes.TryAdd(commonType, 0))
+                        if (DnsSdNameValidator.TryNormalizeServiceType(commonType, out var normalizedType) &&
+                            _discoveredTypes.TryAdd(normalizedType, 0))
                         {
-                            BrowseServiceType(commonType);
+                            BrowseServiceType(normalizedType, isPrimaryBrowse: false);
                         }
                     }
                 }
@@ -144,6 +169,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         }
         catch (Exception ex)
         {
+            CleanupBrowseRequest(key, cancelInFlight: false);
             _logger.LogError(ex, "Failed to start meta-services browse");
             var (detailedMessage, errorInfo) = CreateBrowseError(ex);
             SetState(DiscoveryState.Error, detailedMessage, errorInfo);
@@ -151,13 +177,16 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         }
     }
 
-    private unsafe void BrowseServiceType(string serviceType)
+    private unsafe void BrowseServiceType(string serviceType, bool isPrimaryBrowse = false)
     {
-        var cleanType = serviceType.Trim();
-        if (!cleanType.EndsWith(".local", StringComparison.OrdinalIgnoreCase))
+        if (!DnsSdNameValidator.TryNormalizeServiceType(serviceType, out var cleanType))
         {
-            cleanType += ".local";
+            _logger.LogDebug("Ignoring invalid DNS-SD service type PTR: '{ServiceType}'", serviceType);
+            return;
         }
+
+        if (GetSessionToken().IsCancellationRequested)
+            return;
 
         if (_activeBrowseCancels.ContainsKey(cleanType))
             return;
@@ -185,15 +214,63 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             }
             else
             {
-                _logger.LogDebug("DnsServiceResolve for '{ServiceType}' scheduled", serviceType);
+                _logger.LogDebug("DnsServiceBrowse for '{ServiceType}' scheduled", cleanType);
             }
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to browse service type '{ServiceType}'", cleanType);
-            var (detailedMessage, errorInfo) = CreateBrowseError(ex, cleanType);
-            SetState(DiscoveryState.Error, detailedMessage, errorInfo);
-            throw new InvalidOperationException(detailedMessage, ex);
+            CleanupBrowseRequest(cleanType, cancelInFlight: false);
+
+            if (isPrimaryBrowse || DnsCacheRegistryHelper.IsMdnsDisabledInRegistry())
+            {
+                _logger.LogError(ex, "Failed to browse service type '{ServiceType}'", cleanType);
+                var (detailedMessage, errorInfo) = CreateBrowseError(ex, cleanType);
+                SetState(DiscoveryState.Error, detailedMessage, errorInfo);
+                throw new InvalidOperationException(detailedMessage, ex);
+            }
+
+            _logger.LogWarning(ex, "Skipping failed secondary browse for service type '{ServiceType}' (HRESULT: 0x{Hr:X8})", cleanType, ex.HResult);
+        }
+    }
+
+    private unsafe void CleanupBrowseRequest(string key, bool cancelInFlight)
+    {
+        if (_activeBrowseCancels.TryRemove(key, out var pCancelInt))
+        {
+            var pCancel = (DNS_SERVICE_CANCEL*)pCancelInt;
+            try
+            {
+                if (cancelInFlight && pCancel != null)
+                {
+                    var dnsStatus = PInvoke.DnsServiceBrowseCancel(in *pCancel);
+                    var hr = PInvoke.HRESULT_FROM_WIN32((WIN32_ERROR)dnsStatus);
+                    hr.ThrowOnFailure();
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogTrace(ex, "Exception cancelling browse for '{Key}'", key);
+            }
+            finally
+            {
+                if (pCancel != null)
+                {
+                    NativeMemory.Free(pCancel);
+                }
+            }
+        }
+
+        if (_activeBrowseRequests.TryRemove(key, out var pReqInt))
+        {
+            var pReq = (DNS_SERVICE_BROWSE_REQUEST*)pReqInt;
+            if (pReq != null)
+            {
+                if (pReq->QueryName.Value != null)
+                {
+                    Marshal.FreeHGlobal((nint)pReq->QueryName.Value);
+                }
+                NativeMemory.Free(pReq);
+            }
         }
     }
 
@@ -225,22 +302,13 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static unsafe void StaticMetaBrowseCallback(uint status, void* pQueryContext, DNS_RECORDW* pDnsRecord)
-    {
-        _currentInstance?.HandleMetaBrowseRecord(status, pQueryContext, pDnsRecord);
-    }
+    private static unsafe void StaticMetaBrowseCallback(uint status, void* pQueryContext, DNS_RECORDW* pDnsRecord) => _currentInstance?.HandleMetaBrowseRecord(status, pQueryContext, pDnsRecord);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static unsafe void StaticTypeBrowseCallback(uint status, void* pQueryContext, DNS_RECORDW* pDnsRecord)
-    {
-        _currentInstance?.HandleTypeBrowseRecord(status, pQueryContext, pDnsRecord);
-    }
+    private static unsafe void StaticTypeBrowseCallback(uint status, void* pQueryContext, DNS_RECORDW* pDnsRecord) => _currentInstance?.HandleTypeBrowseRecord(status, pQueryContext, pDnsRecord);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static unsafe void StaticResolveCallback(uint status, void* pQueryContext, DNS_SERVICE_INSTANCE* pInstance)
-    {
-        _currentInstance?.HandleResolvedInstance(status, pQueryContext, pInstance);
-    }
+    private static unsafe void StaticResolveCallback(uint status, void* pQueryContext, DNS_SERVICE_INSTANCE* pInstance) => _currentInstance?.HandleResolvedInstance(status, pQueryContext, pInstance);
 
     private unsafe void HandleMetaBrowseRecord(uint status, void* pQueryContext, DNS_RECORDW* pDnsRecord)
     {
@@ -249,41 +317,40 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
         try
         {
+            var sessionToken = GetSessionToken();
+            if (sessionToken.IsCancellationRequested)
+                return;
+
             var curr = pDnsRecord;
             while (curr != null)
             {
+                if (sessionToken.IsCancellationRequested)
+                    break;
+
                 if (curr->wType == (ushort)PInvoke.DNS_TYPE_PTR)
                 {
                     var pNameHost = curr->Data.PTR.pNameHost;
                     if (pNameHost.Value != null)
                     {
                         var serviceType = new string(pNameHost.Value);
-                        if (!string.IsNullOrWhiteSpace(serviceType))
+                        if (DnsSdNameValidator.TryNormalizeServiceType(serviceType, out var cleanType))
                         {
-                            if (_discoveredTypes.TryAdd(serviceType, 0))
+                            if (_discoveredTypes.TryAdd(cleanType, 0))
                             {
-                                _logger.LogInformation("Discovered advertised DNS-SD service type: '{ServiceType}' -> Recursively scanning instances", serviceType);
-                                BrowseServiceType(serviceType);
+                                _logger.LogInformation("Discovered advertised DNS-SD service type: '{ServiceType}' -> Recursively scanning instances", cleanType);
+                                BrowseServiceType(cleanType, isPrimaryBrowse: false);
                             }
 
-                            // If serviceType is a subtype (e.g., _rrkSD02jpiAwI4Qh._usp-agt-mqtt._tcp.local),
-                            // also extract and browse the canonical base service type (e.g., _usp-agt-mqtt._tcp.local).
-                            var labels = serviceType.TrimEnd('.').Split('.');
-                            if (labels.Length >= 3)
+                            if (DnsSdNameValidator.TryExtractBaseServiceType(cleanType, out var baseType) &&
+                                _discoveredTypes.TryAdd(baseType, 0))
                             {
-                                var isLocal = labels[^1].Equals("local", StringComparison.OrdinalIgnoreCase);
-                                var proto = isLocal && labels.Length >= 4 ? labels[^2] : labels[^1];
-                                var baseName = isLocal && labels.Length >= 4 ? labels[^3] : labels[^2];
-                                if (baseName.StartsWith('_') && (proto.Equals("_tcp", StringComparison.OrdinalIgnoreCase) || proto.Equals("_udp", StringComparison.OrdinalIgnoreCase)))
-                                {
-                                    var baseType = $"{baseName}.{proto}.local";
-                                    if (_discoveredTypes.TryAdd(baseType, 0))
-                                    {
-                                        _logger.LogInformation("Discovered base DNS-SD service type from subtype: '{BaseType}'", baseType);
-                                        BrowseServiceType(baseType);
-                                    }
-                                }
+                                _logger.LogInformation("Discovered base DNS-SD service type from subtype: '{BaseType}'", baseType);
+                                BrowseServiceType(baseType, isPrimaryBrowse: false);
                             }
+                        }
+                        else if (!string.IsNullOrWhiteSpace(serviceType))
+                        {
+                            _logger.LogDebug("Ignoring invalid meta-browse PTR record: '{ServiceType}'", serviceType);
                         }
                     }
                 }
@@ -311,16 +378,23 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
         try
         {
+            var sessionToken = GetSessionToken();
+            if (sessionToken.IsCancellationRequested)
+                return;
+
             var curr = pDnsRecord;
             while (curr != null)
             {
+                if (sessionToken.IsCancellationRequested)
+                    break;
+
                 if (curr->wType == (ushort)PInvoke.DNS_TYPE_PTR)
                 {
                     var pNameHost = curr->Data.PTR.pNameHost;
                     if (pNameHost.Value != null)
                     {
                         var fullInstancePath = new string(pNameHost.Value);
-                        if (!string.IsNullOrWhiteSpace(fullInstancePath))
+                        if (DnsSdNameValidator.IsValidInstancePath(fullInstancePath))
                         {
                             var (instanceName, serviceType, domain) = ParseFullInstancePath(fullInstancePath);
 
@@ -359,7 +433,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                                     {
                                         _logger.LogInformation("Discovered service instance: '{InstancePath}'", fullInstancePath);
                                         ServiceDiscovered?.Invoke(this, new ServiceDiscoveredEventArgs(initialService));
-                                        ResolveServiceInstance(fullInstancePath);
+                                        EnqueueResolveServiceInstance(fullInstancePath);
                                     }
                                     else
                                     {
@@ -371,6 +445,10 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                                     }
                                 }
                             }
+                        }
+                        else if (!string.IsNullOrWhiteSpace(fullInstancePath))
+                        {
+                            _logger.LogDebug("Ignoring invalid instance PTR record: '{InstancePath}'", fullInstancePath);
                         }
                     }
                 }
@@ -391,7 +469,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         }
     }
 
-    private unsafe void CleanupResolveRequest(string fullInstancePath, bool cancelInFlight = true)
+    private unsafe void CleanupResolveRequest(string fullInstancePath, bool cancelInFlight = true, bool drainQueue = true)
     {
         if (_resolveTimeouts.TryRemove(fullInstancePath, out var timeoutCts))
         {
@@ -446,51 +524,106 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 }
             }
         }
+
+        _queuedOrActiveResolves.TryRemove(fullInstancePath, out _);
+
+        if (drainQueue)
+        {
+            DrainResolveQueue();
+        }
     }
 
-    private void HandleResolutionTimeoutOrFailure(string fullInstancePath, ResolutionFailureReason reason, string? details = null)
+    private void EnqueueResolveServiceInstance(string fullInstancePath)
     {
-        CleanupResolveRequest(fullInstancePath);
+        if (GetSessionToken().IsCancellationRequested)
+            return;
+
+        if (!_queuedOrActiveResolves.TryAdd(fullInstancePath, 0))
+            return;
+
+        _pendingResolves.Enqueue(fullInstancePath);
+        DrainResolveQueue();
+    }
+
+    private void DrainResolveQueue()
+    {
+        var sessionToken = GetSessionToken();
+        if (sessionToken.IsCancellationRequested)
+            return;
+
+        lock (_resolveQueueLock)
+        {
+            while (!sessionToken.IsCancellationRequested &&
+                   _activeResolveCancels.Count < MaxConcurrentResolves &&
+                   _pendingResolves.TryDequeue(out var nextInstancePath))
+            {
+                StartResolveServiceInstance(nextInstancePath, sessionToken);
+            }
+        }
+    }
+
+    private void HandleResolutionTimeoutOrFailure(string fullInstancePath, ResolutionFailureReason reason, string? details = null, bool cancelInFlight = true)
+    {
+        CleanupResolveRequest(fullInstancePath, cancelInFlight: cancelInFlight);
+
+        var sessionToken = GetSessionToken();
+        if (sessionToken.IsCancellationRequested)
+            return;
 
         _ = Task.Run(async () =>
         {
-            if (_discoveredServices.TryGetValue(fullInstancePath, out var svc))
+            try
             {
-                if (svc.ResolutionStatus == ResolutionStatus.Resolved || svc.IPv4Addresses.Count > 0 || svc.IPv6Addresses.Count > 0)
-                {
+                if (sessionToken.IsCancellationRequested)
                     return;
-                }
 
-                if (svc.ResolutionStatus == ResolutionStatus.Resolving)
+                if (_discoveredServices.TryGetValue(fullInstancePath, out var svc))
                 {
-                    // If host is not provided, try inferring from '@ <host>' in instance name (e.g. CUPS Bonjour printers)
-                    if (string.IsNullOrWhiteSpace(svc.HostName) && svc.InstanceName.Contains('@'))
+                    if (svc.ResolutionStatus == ResolutionStatus.Resolved || svc.IPv4Addresses.Count > 0 || svc.IPv6Addresses.Count > 0)
                     {
-                        var atIdx = svc.InstanceName.LastIndexOf('@');
-                        var hostCandidate = svc.InstanceName[(atIdx + 1)..].Trim();
-                        if (!string.IsNullOrWhiteSpace(hostCandidate))
-                        {
-                            svc.HostName = hostCandidate.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
-                                ? hostCandidate
-                                : $"{hostCandidate}.local";
-                            _logger.LogInformation("Inferred host '{Host}' from instance '{Instance}'", svc.HostName, svc.InstanceName);
-                        }
+                        return;
                     }
 
-                    if (!string.IsNullOrWhiteSpace(svc.HostName))
+                    if (svc.ResolutionStatus == ResolutionStatus.Resolving)
                     {
-                        await ResolveIpAddressesAsync(svc);
-                    }
-                    else
-                    {
-                        svc.ResolutionStatus = ResolutionStatus.Failed;
-                        svc.FailureReason = reason;
-                        svc.FailureDetails = details;
-                        ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(svc));
+                        // If host is not provided, try inferring from '@ <host>' in instance name (e.g. CUPS Bonjour printers)
+                        if (string.IsNullOrWhiteSpace(svc.HostName) && svc.InstanceName.Contains('@'))
+                        {
+                            var atIdx = svc.InstanceName.LastIndexOf('@');
+                            var hostCandidate = svc.InstanceName[(atIdx + 1)..].Trim();
+                            if (!string.IsNullOrWhiteSpace(hostCandidate))
+                            {
+                                var candidate = hostCandidate.EndsWith(".local", StringComparison.OrdinalIgnoreCase)
+                                    ? hostCandidate
+                                    : $"{hostCandidate}.local";
+                                if (DnsSdNameValidator.TryNormalizeHostName(candidate, out var normalizedHost))
+                                {
+                                    svc.HostName = normalizedHost;
+                                    _logger.LogInformation("Inferred host '{Host}' from instance '{Instance}'", svc.HostName, svc.InstanceName);
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(svc.HostName))
+                        {
+                            await ResolveIpAddressesAsync(svc, sessionToken).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            svc.ResolutionStatus = ResolutionStatus.Failed;
+                            svc.FailureReason = reason;
+                            svc.FailureDetails = details;
+                            ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(svc));
+                        }
                     }
                 }
             }
-        });
+            catch (OperationCanceledException) { }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error handling resolution failure for '{InstancePath}'", fullInstancePath);
+            }
+        }, sessionToken);
     }
 
     private void ScheduleResolveTimeout(string fullInstancePath, CancellationToken token)
@@ -499,7 +632,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         {
             try
             {
-                await Task.Delay(_resolveTimeout, token);
+                await Task.Delay(_resolveTimeout, token).ConfigureAwait(false);
                 _logger.LogInformation("Resolution timed out for instance '{InstancePath}'", fullInstancePath);
                 HandleResolutionTimeoutOrFailure(fullInstancePath, ResolutionFailureReason.Timeout, null);
             }
@@ -511,9 +644,9 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         }, token);
     }
 
-    private unsafe void ResolveServiceInstance(string fullInstancePath)
+    private unsafe void StartResolveServiceInstance(string fullInstancePath, CancellationToken sessionToken)
     {
-        if (_activeResolveCancels.ContainsKey(fullInstancePath))
+        if (sessionToken.IsCancellationRequested || _activeResolveCancels.ContainsKey(fullInstancePath))
             return;
 
         try
@@ -531,7 +664,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             _activeResolveRequests[fullInstancePath] = (nint)pReq;
             _activeResolveCancels[fullInstancePath] = (nint)pCancel;
 
-            var cts = new CancellationTokenSource();
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
             _resolveTimeouts[fullInstancePath] = cts;
             ScheduleResolveTimeout(fullInstancePath, cts.Token);
 
@@ -543,12 +676,12 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 {
                     hr.ThrowOnFailure();
                 }
-                catch (Win32Exception ex)
+                catch (Exception ex)
                 {
                     _logger.LogWarning(
                         ex, "DnsServiceResolve for '{InstancePath}' returned non-pending code: {ErrorCode} (0x{Hr:X8})",
                         fullInstancePath, dnsStatus, (uint)hr);
-                    HandleResolutionTimeoutOrFailure(fullInstancePath, ResolutionFailureReason.DnsQueryFailed, ex.Message);
+                    HandleResolutionTimeoutOrFailure(fullInstancePath, ResolutionFailureReason.DnsQueryFailed, ex.Message, cancelInFlight: false);
                 }
             }
             else
@@ -559,6 +692,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to resolve instance '{InstancePath}'", fullInstancePath);
+            CleanupResolveRequest(fullInstancePath, cancelInFlight: false);
         }
     }
 
@@ -575,6 +709,10 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 CleanupResolveRequest(fullPath, cancelInFlight: false);
             }
 
+            var sessionToken = GetSessionToken();
+            if (sessionToken.IsCancellationRequested)
+                return;
+
             var service = ParseResolvedInstance(pInstance);
             if (service != null)
             {
@@ -585,7 +723,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                     _logger.LogInformation("Discovered service [{ServiceType}]: '{InstanceName}' on host '{Host}' ({Endpoint}) via Win32",
                         service.ServiceType, service.InstanceName, service.HostName, service.FormattedEndpoint);
                     ServiceDiscovered?.Invoke(this, new ServiceDiscoveredEventArgs(service));
-                    _ = Task.Run(() => ResolveIpAddressesAsync(service));
+                    _ = Task.Run(() => ResolveIpAddressesAsync(service, sessionToken), sessionToken);
                 }
                 else
                 {
@@ -626,7 +764,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                     if (changed)
                     {
                         ServiceUpdated?.Invoke(this, new ServiceUpdatedEventArgs(existing));
-                        _ = Task.Run(() => ResolveIpAddressesAsync(existing));
+                        _ = Task.Run(() => ResolveIpAddressesAsync(existing, sessionToken), sessionToken);
                     }
                 }
             }
@@ -657,7 +795,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         var txtRecords = new List<TxtRecordItem>();
         if (pInst->dwPropertyCount > 0 && pInst->keys != null && pInst->values != null)
         {
-            for (int i = 0; i < pInst->dwPropertyCount; i++)
+            for (var i = 0; i < pInst->dwPropertyCount; i++)
             {
                 var pKey = pInst->keys[i];
                 var pVal = pInst->values[i];
@@ -751,8 +889,11 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         return (instanceSpan.ToString(), $"{typeSpan}.{protoSpan}", domainSpan.ToString());
     }
 
-    private async Task ResolveIpAddressesAsync(DiscoveredService service)
+    private async Task ResolveIpAddressesAsync(DiscoveredService service, CancellationToken ct = default)
     {
+        if (ct.IsCancellationRequested)
+            return;
+
         var hadNativeAddresses = service.IPv4Addresses.Count > 0 || service.IPv6Addresses.Count > 0;
 
         if (string.IsNullOrWhiteSpace(service.HostName))
@@ -762,7 +903,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 service.ResolutionStatus = ResolutionStatus.Failed;
                 service.FailureReason = ResolutionFailureReason.NoHostName;
                 service.FailureDetails = null;
-                if (_discoveredServices.TryGetValue(service.Id, out var existingNoHost))
+                if (!ct.IsCancellationRequested && _discoveredServices.TryGetValue(service.Id, out var existingNoHost))
                 {
                     existingNoHost.ResolutionStatus = service.ResolutionStatus;
                     existingNoHost.FailureReason = service.FailureReason;
@@ -773,7 +914,18 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             return;
         }
 
-        var result = await NativeDnsHostResolver.ResolveHostAddressesAsync(service.HostName).ConfigureAwait(false);
+        HostResolutionResult result;
+        try
+        {
+            result = await NativeDnsHostResolver.ResolveHostAddressesAsync(service.HostName, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        if (ct.IsCancellationRequested)
+            return;
 
         foreach (var ip in result.IPv4Addresses)
         {
@@ -806,7 +958,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             service.FailureDetails = result.FailureDetails;
         }
 
-        if (_discoveredServices.TryGetValue(service.Id, out var target))
+        if (!ct.IsCancellationRequested && _discoveredServices.TryGetValue(service.Id, out var target))
         {
             target.IPv4Addresses = service.IPv4Addresses;
             target.IPv6Addresses = service.IPv6Addresses;
@@ -834,12 +986,12 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         CleanupResolveRequest(service.Id);
 
         // 1. Re-initiate full DNS-SD instance resolution to query SRV/TXT and discover host name
-        ResolveServiceInstance(service.Id);
+        EnqueueResolveServiceInstance(service.Id);
 
         // 2. If host name is already present, also resolve host IP addresses directly
         if (!string.IsNullOrWhiteSpace(service.HostName))
         {
-            await ResolveIpAddressesAsync(service);
+            await ResolveIpAddressesAsync(service, ct);
         }
 
         return service;
@@ -849,93 +1001,35 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
     {
         lock (_lock)
         {
-            foreach (var pCancelInt in _activeBrowseCancels.Values)
-            {
-                var pCancel = (DNS_SERVICE_CANCEL*)pCancelInt;
-                try
-                {
-                    if (pCancel != null)
-                    {
-                        var dnsStatus = PInvoke.DnsServiceBrowseCancel(in *pCancel);
-                        var hr = PInvoke.HRESULT_FROM_WIN32((WIN32_ERROR)dnsStatus);
-                        hr.ThrowOnFailure();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogTrace(ex, "Exception cancelling browse");
-                }
-                finally
-                {
-                    if (pCancel != null)
-                    {
-                        NativeMemory.Free(pCancel);
-                    }
-                }
-            }
-            _activeBrowseCancels.Clear();
-
-            foreach (var pReqInt in _activeBrowseRequests.Values)
-            {
-                var pReq = (DNS_SERVICE_BROWSE_REQUEST*)pReqInt;
-                if (pReq != null)
-                {
-                    if (pReq->QueryName.Value != null)
-                    {
-                        Marshal.FreeHGlobal((nint)pReq->QueryName.Value);
-                    }
-                    NativeMemory.Free(pReq);
-                }
-            }
-            _activeBrowseRequests.Clear();
-
-            foreach (var pCancelInt in _activeResolveCancels.Values)
-            {
-                var pCancel = (DNS_SERVICE_CANCEL*)pCancelInt;
-                try
-                {
-                    if (pCancel != null)
-                    {
-                        var dnsStatus = PInvoke.DnsServiceResolveCancel(in *pCancel);
-                        var hr = PInvoke.HRESULT_FROM_WIN32((WIN32_ERROR)dnsStatus);
-                        hr.ThrowOnFailure();
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogTrace(ex, "Exception cancelling resolve");
-                }
-                finally
-                {
-                    if (pCancel != null)
-                    {
-                        NativeMemory.Free(pCancel);
-                    }
-                }
-            }
-            _activeResolveCancels.Clear();
-
-            foreach (var pReqInt in _activeResolveRequests.Values)
-            {
-                var pReq = (DNS_SERVICE_RESOLVE_REQUEST*)pReqInt;
-                if (pReq != null)
-                {
-                    if (pReq->QueryName.Value != null)
-                    {
-                        Marshal.FreeHGlobal((nint)pReq->QueryName.Value);
-                    }
-                    NativeMemory.Free(pReq);
-                }
-            }
-            _activeResolveRequests.Clear();
-
-            foreach (var timeout in _resolveTimeouts.Values)
+            var oldCts = Interlocked.Exchange(ref _sessionCts, null);
+            if (oldCts != null)
             {
                 try
-                { timeout.Cancel(); timeout.Dispose(); }
+                {
+                    oldCts.Cancel();
+                    oldCts.Dispose();
+                }
                 catch { }
             }
-            _resolveTimeouts.Clear();
+
+            while (_pendingResolves.TryDequeue(out _))
+            { }
+            _queuedOrActiveResolves.Clear();
+
+            var browseKeys = _activeBrowseCancels.Keys.Union(_activeBrowseRequests.Keys, StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (var key in browseKeys)
+            {
+                CleanupBrowseRequest(key, cancelInFlight: true);
+            }
+
+            var resolveKeys = _activeResolveCancels.Keys
+                .Union(_activeResolveRequests.Keys, StringComparer.OrdinalIgnoreCase)
+                .Union(_resolveTimeouts.Keys, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            foreach (var key in resolveKeys)
+            {
+                CleanupResolveRequest(key, cancelInFlight: true, drainQueue: false);
+            }
 
             State = DiscoveryState.Idle;
         }

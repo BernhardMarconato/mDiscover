@@ -1,11 +1,12 @@
 using System.Net;
-using Windows.Win32;
-using Windows.Win32.Foundation;
-using Windows.Win32.NetworkManagement.Dns;
+using mDiscover.Core.Common;
 using mDiscover.Core.Extensions;
 using mDiscover.Core.Models;
 using mDiscover.Core.Services;
 using mDiscover.Providers.Win32.Extensions;
+using Windows.Win32;
+using Windows.Win32.Foundation;
+using Windows.Win32.NetworkManagement.Dns;
 
 namespace mDiscover.Providers.Win32;
 
@@ -16,55 +17,73 @@ internal static class NativeDnsHostResolver
 {
     private const uint DNS_QUERY_MULTICAST_WAIT = 0x00040000;
     private const uint DNS_QUERY_STANDARD = 0x00000000;
+    private const int MaxConcurrentHostLookups = 16;
+
+    private static readonly SemaphoreSlim _lookupThrottle = new(MaxConcurrentHostLookups, MaxConcurrentHostLookups);
 
     /// <summary>
     /// Asynchronously queries native Windows DNS APIs for mDNS A/AAAA records with managed fallback.
     /// </summary>
     internal static async Task<HostResolutionResult> ResolveHostAddressesAsync(string hostName, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(hostName))
+        if (!DnsSdNameValidator.TryNormalizeHostName(hostName, out var cleanHost))
         {
             return new HostResolutionResult([], [], ResolutionFailureReason.NoHostName, null);
         }
 
-        var cleanHost = hostName.Trim().TrimEnd('.');
-        var ipv4 = new List<IPAddress>();
-        var ipv6 = new List<IPAddress>();
-
-        var (hrA, hrAAAA) = await Task.Run(() => QueryNativeDnsRecords(cleanHost, ipv4, ipv6), ct).ConfigureAwait(false);
-
-        if (ipv4.Count > 0 || ipv6.Count > 0)
-        {
-            return new HostResolutionResult(ipv4, ipv6, ResolutionFailureReason.None, null, IsFallback: false);
-        }
-
-        // Fallback to system getaddrinfo (the same resolver stack used by ping / BCL)
+        await _lookupThrottle.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var fallbackResult = await DnsHostResolver.ResolveHostAddressesAsync(cleanHost, ct).ConfigureAwait(false);
-            if (fallbackResult.IPv4Addresses.Count > 0 || fallbackResult.IPv6Addresses.Count > 0)
+            ct.ThrowIfCancellationRequested();
+
+            var ipv4 = new List<IPAddress>();
+            var ipv6 = new List<IPAddress>();
+
+            var (hrA, hrAAAA) = await Task.Run(() => QueryNativeDnsRecords(cleanHost, ipv4, ipv6), ct).ConfigureAwait(false);
+
+            if (ipv4.Count > 0 || ipv6.Count > 0)
             {
-                return new HostResolutionResult(fallbackResult.IPv4Addresses, fallbackResult.IPv6Addresses, ResolutionFailureReason.None, null, IsFallback: true);
+                return new HostResolutionResult(ipv4, ipv6, ResolutionFailureReason.None, null, IsFallback: false);
             }
-        }
-        catch { }
 
-        if (hrA == WIN32_ERROR.ERROR_TIMEOUT || hrAAAA == WIN32_ERROR.ERROR_TIMEOUT)
+            ct.ThrowIfCancellationRequested();
+
+            // Fallback to system getaddrinfo (the same resolver stack used by ping / BCL)
+            try
+            {
+                var fallbackResult = await DnsHostResolver.ResolveHostAddressesAsync(cleanHost, ct).ConfigureAwait(false);
+                if (fallbackResult.IPv4Addresses.Count > 0 || fallbackResult.IPv6Addresses.Count > 0)
+                {
+                    return new HostResolutionResult(fallbackResult.IPv4Addresses, fallbackResult.IPv6Addresses, ResolutionFailureReason.None, null, IsFallback: true);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch { }
+
+            if (hrA == WIN32_ERROR.ERROR_TIMEOUT || hrAAAA == WIN32_ERROR.ERROR_TIMEOUT)
+            {
+                return new HostResolutionResult([], [], ResolutionFailureReason.Timeout, null);
+            }
+
+            if (hrA is not WIN32_ERROR.NO_ERROR and not (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
+            {
+                return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, hrA.ToFormattedString());
+            }
+
+            if (hrAAAA is not WIN32_ERROR.NO_ERROR and not (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
+            {
+                return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, hrAAAA.ToFormattedString());
+            }
+
+            return new HostResolutionResult([], [], ResolutionFailureReason.NoAddressesFound, null);
+        }
+        finally
         {
-            return new HostResolutionResult([], [], ResolutionFailureReason.Timeout, null);
+            _lookupThrottle.Release();
         }
-
-        if (hrA is not WIN32_ERROR.NO_ERROR and not (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
-        {
-            return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, hrA.ToFormattedString());
-        }
-
-        if (hrAAAA is not WIN32_ERROR.NO_ERROR and not (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
-        {
-            return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, hrAAAA.ToFormattedString());
-        }
-
-        return new HostResolutionResult([], [], ResolutionFailureReason.NoAddressesFound, null);
     }
 
     private static unsafe (WIN32_ERROR hrA, WIN32_ERROR hrAAAA) QueryNativeDnsRecords(string cleanHost, List<IPAddress> ipv4, List<IPAddress> ipv6)
