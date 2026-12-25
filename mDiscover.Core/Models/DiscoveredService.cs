@@ -59,5 +59,40 @@ public class DiscoveredService
             return (Port is 80 or 443) ? $"{scheme}://{targetHost}" : $"{scheme}://{targetHost}:{Port}";
         }
     }
+
+    /// <summary>
+    /// Merges resolved IP addresses and updates resolution status and failure fields from a host lookup result.
+    /// </summary>
+    public void ApplyResolutionResult(HostResolutionResult result, bool hadNativeAddresses = false)
+    {
+        foreach (var ip in result.IPv4Addresses)
+        {
+            if (!IPv4Addresses.Contains(ip))
+                IPv4Addresses.Add(ip);
+        }
+
+        foreach (var ip in result.IPv6Addresses)
+        {
+            if (!IPv6Addresses.Contains(ip))
+                IPv6Addresses.Add(ip);
+        }
+
+        IsFallbackResolution = !hadNativeAddresses && result.IsFallback;
+
+        if (IPv4Addresses.Count > 0 || IPv6Addresses.Count > 0)
+        {
+            ResolutionStatus = ResolutionStatus.Resolved;
+            FailureReason = ResolutionFailureReason.None;
+            FailureDetails = null;
+        }
+        else
+        {
+            ResolutionStatus = ResolutionStatus.Failed;
+            FailureReason = result.FailureReason != ResolutionFailureReason.None
+                ? result.FailureReason
+                : ResolutionFailureReason.NoAddressesFound;
+            FailureDetails = result.FailureDetails;
+        }
+    }
 }
 

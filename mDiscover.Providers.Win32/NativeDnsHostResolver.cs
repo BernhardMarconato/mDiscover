@@ -20,46 +20,48 @@ internal static class NativeDnsHostResolver
     private const int MaxConcurrentHostLookups = 16;
 
     private static readonly SemaphoreSlim _lookupThrottle = new(MaxConcurrentHostLookups, MaxConcurrentHostLookups);
+    private static readonly SingleFlight<string, HostResolutionResult> _hostLookups = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
     /// Asynchronously queries native Windows DNS APIs for mDNS A/AAAA records with managed fallback.
+    /// Concurrent requests for the same hostname share a single in-flight lookup.
     /// </summary>
-    internal static async Task<HostResolutionResult> ResolveHostAddressesAsync(string hostName, CancellationToken ct = default)
+    internal static Task<HostResolutionResult> ResolveHostAddressesAsync(string hostName, CancellationToken ct = default)
     {
         if (!DnsSdNameValidator.TryNormalizeHostName(hostName, out var cleanHost))
         {
-            return new HostResolutionResult([], [], ResolutionFailureReason.NoHostName, null);
+            return Task.FromResult(new HostResolutionResult([], [], ResolutionFailureReason.NoHostName, null));
         }
 
-        await _lookupThrottle.WaitAsync(ct).ConfigureAwait(false);
+        return _hostLookups.RunAsync(
+            cleanHost,
+            () => ResolveHostAddressesCoreAsync(cleanHost),
+            ct);
+    }
+
+    private static async Task<HostResolutionResult> ResolveHostAddressesCoreAsync(string cleanHost)
+    {
+        await _lookupThrottle.WaitAsync().ConfigureAwait(false);
         try
         {
-            ct.ThrowIfCancellationRequested();
-
             var ipv4 = new List<IPAddress>();
             var ipv6 = new List<IPAddress>();
 
-            var (hrA, hrAAAA) = await Task.Run(() => QueryNativeDnsRecords(cleanHost, ipv4, ipv6), ct).ConfigureAwait(false);
+            var (hrA, hrAAAA) = await Task.Run(() => QueryNativeDnsRecords(cleanHost, ipv4, ipv6)).ConfigureAwait(false);
 
             if (ipv4.Count > 0 || ipv6.Count > 0)
             {
                 return new HostResolutionResult(ipv4, ipv6, ResolutionFailureReason.None, null, IsFallback: false);
             }
 
-            ct.ThrowIfCancellationRequested();
-
             // Fallback to system getaddrinfo (the same resolver stack used by ping / BCL)
             try
             {
-                var fallbackResult = await DnsHostResolver.ResolveHostAddressesAsync(cleanHost, ct).ConfigureAwait(false);
+                var fallbackResult = await DnsHostResolver.ResolveHostAddressesAsync(cleanHost).ConfigureAwait(false);
                 if (fallbackResult.IPv4Addresses.Count > 0 || fallbackResult.IPv6Addresses.Count > 0)
                 {
                     return new HostResolutionResult(fallbackResult.IPv4Addresses, fallbackResult.IPv6Addresses, ResolutionFailureReason.None, null, IsFallback: true);
                 }
-            }
-            catch (OperationCanceledException)
-            {
-                throw;
             }
             catch { }
 

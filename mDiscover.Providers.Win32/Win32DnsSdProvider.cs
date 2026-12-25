@@ -63,25 +63,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
     private readonly Lock _lock = new();
     private readonly Lock _resolveQueueLock = new();
-    private CancellationTokenSource? _sessionCts;
-
-    private CancellationToken GetSessionToken()
-    {
-        var cts = Volatile.Read(ref _sessionCts);
-        if (cts == null)
-        {
-            return new CancellationToken(canceled: true);
-        }
-
-        try
-        {
-            return cts.Token;
-        }
-        catch (ObjectDisposedException)
-        {
-            return new CancellationToken(canceled: true);
-        }
-    }
+    private readonly SessionCancellation _session = new();
 
     public Win32DnsSdProvider(TimeProvider? timeProvider = null, ILogger<Win32DnsSdProvider>? logger = null)
     {
@@ -101,7 +83,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 _currentInstance = this;
                 _discoveredServices.Clear();
                 _discoveredTypes.Clear();
-                Volatile.Write(ref _sessionCts, new CancellationTokenSource());
+                _session.StartNew();
                 State = DiscoveryState.Discovering;
 
                 if (options.TargetServiceTypes != null && options.TargetServiceTypes.Count > 0)
@@ -185,7 +167,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             return;
         }
 
-        if (GetSessionToken().IsCancellationRequested)
+        if (_session.Token.IsCancellationRequested)
             return;
 
         if (_activeBrowseCancels.ContainsKey(cleanType))
@@ -317,7 +299,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
         try
         {
-            var sessionToken = GetSessionToken();
+            var sessionToken = _session.Token;
             if (sessionToken.IsCancellationRequested)
                 return;
 
@@ -378,7 +360,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
         try
         {
-            var sessionToken = GetSessionToken();
+            var sessionToken = _session.Token;
             if (sessionToken.IsCancellationRequested)
                 return;
 
@@ -535,7 +517,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
     private void EnqueueResolveServiceInstance(string fullInstancePath)
     {
-        if (GetSessionToken().IsCancellationRequested)
+        if (_session.Token.IsCancellationRequested)
             return;
 
         if (!_queuedOrActiveResolves.TryAdd(fullInstancePath, 0))
@@ -547,7 +529,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
 
     private void DrainResolveQueue()
     {
-        var sessionToken = GetSessionToken();
+        var sessionToken = _session.Token;
         if (sessionToken.IsCancellationRequested)
             return;
 
@@ -566,7 +548,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
     {
         CleanupResolveRequest(fullInstancePath, cancelInFlight: cancelInFlight);
 
-        var sessionToken = GetSessionToken();
+        var sessionToken = _session.Token;
         if (sessionToken.IsCancellationRequested)
             return;
 
@@ -709,7 +691,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
                 CleanupResolveRequest(fullPath, cancelInFlight: false);
             }
 
-            var sessionToken = GetSessionToken();
+            var sessionToken = _session.Token;
             if (sessionToken.IsCancellationRequested)
                 return;
 
@@ -927,36 +909,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
         if (ct.IsCancellationRequested)
             return;
 
-        foreach (var ip in result.IPv4Addresses)
-        {
-            if (!service.IPv4Addresses.Contains(ip))
-            {
-                service.IPv4Addresses.Add(ip);
-            }
-        }
-
-        foreach (var ip in result.IPv6Addresses)
-        {
-            if (!service.IPv6Addresses.Contains(ip))
-            {
-                service.IPv6Addresses.Add(ip);
-            }
-        }
-
-        service.IsFallbackResolution = !hadNativeAddresses && result.IsFallback;
-
-        if (service.IPv4Addresses.Count > 0 || service.IPv6Addresses.Count > 0)
-        {
-            service.ResolutionStatus = ResolutionStatus.Resolved;
-            service.FailureReason = ResolutionFailureReason.None;
-            service.FailureDetails = null;
-        }
-        else
-        {
-            service.ResolutionStatus = ResolutionStatus.Failed;
-            service.FailureReason = result.FailureReason != ResolutionFailureReason.None ? result.FailureReason : ResolutionFailureReason.NoAddressesFound;
-            service.FailureDetails = result.FailureDetails;
-        }
+        service.ApplyResolutionResult(result, hadNativeAddresses);
 
         if (!ct.IsCancellationRequested && _discoveredServices.TryGetValue(service.Id, out var target))
         {
@@ -1001,16 +954,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
     {
         lock (_lock)
         {
-            var oldCts = Interlocked.Exchange(ref _sessionCts, null);
-            if (oldCts != null)
-            {
-                try
-                {
-                    oldCts.Cancel();
-                    oldCts.Dispose();
-                }
-                catch { }
-            }
+            _session.Cancel();
 
             while (_pendingResolves.TryDequeue(out _))
             { }
