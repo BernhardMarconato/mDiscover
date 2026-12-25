@@ -1,4 +1,3 @@
-using System.ComponentModel;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -8,9 +7,6 @@ namespace mDiscover.Views;
 
 public sealed partial class MainPage : Page
 {
-    private readonly HashSet<ListView> _groupListViews = [];
-    private bool _isSynchronizingSelection;
-
     public MainViewModel ViewModel { get; }
 
     public MainPage() : this(App.Current.Services.GetRequiredService<MainViewModel>())
@@ -23,8 +19,6 @@ public sealed partial class MainPage : Page
         ViewModel = viewModel;
         DataContext = ViewModel;
         InitializeComponent();
-
-        ViewModel.PropertyChanged += OnViewModelPropertyChanged;
 
         // Auto-start discovery scan only on initial startup if idle
         if (ViewModel.DiscoveryState == Core.Models.DiscoveryState.Idle)
@@ -54,108 +48,12 @@ public sealed partial class MainPage : Page
         }
     }
 
-    private void OnServiceListViewLoaded(object sender, RoutedEventArgs e)
+    private void OnServiceItemClick(object sender, RoutedEventArgs e)
     {
-        if (sender is ListView lv)
+        if (sender is Button { Content: Grid grid } &&
+            grid.Children.OfType<Controls.ServiceCardControl>().FirstOrDefault()?.ViewModel is { } item)
         {
-            _groupListViews.Add(lv);
-            SyncListViewSelection(lv);
-        }
-    }
-
-    private void OnServiceListViewUnloaded(object sender, RoutedEventArgs e)
-    {
-        if (sender is ListView lv)
-        {
-            _groupListViews.Remove(lv);
-        }
-    }
-
-    private void OnServiceListViewSelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (_isSynchronizingSelection)
-        {
-            return;
-        }
-
-        if (sender is ListView activeListView && activeListView.SelectedItem is DiscoveredServiceViewModel item)
-        {
-            _isSynchronizingSelection = true;
-            try
-            {
-                ViewModel.SelectedService = item;
-
-                foreach (var lv in _groupListViews)
-                {
-                    if (lv != activeListView && lv.SelectedItem != null)
-                    {
-                        lv.SelectedItem = null;
-                    }
-                }
-            }
-            finally
-            {
-                _isSynchronizingSelection = false;
-            }
-        }
-    }
-
-    private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName == nameof(MainViewModel.SelectedService))
-        {
-            if (_isSynchronizingSelection)
-            {
-                return;
-            }
-
-            _isSynchronizingSelection = true;
-            try
-            {
-                foreach (var lv in _groupListViews)
-                {
-                    SyncListViewSelection(lv);
-                }
-            }
-            finally
-            {
-                _isSynchronizingSelection = false;
-            }
-        }
-    }
-
-    private void SyncListViewSelection(ListView lv)
-    {
-        var target = ViewModel.SelectedService;
-        if (target == null)
-        {
-            if (lv.SelectedItem != null)
-            {
-                lv.SelectedItem = null;
-            }
-            return;
-        }
-
-        if (lv.ItemsSource is IEnumerable<DiscoveredServiceViewModel> items)
-        {
-            var contains = false;
-            foreach (var item in items)
-            {
-                if (ReferenceEquals(item, target) || item.Model.Id == target.Model.Id)
-                {
-                    contains = true;
-                    if (lv.SelectedItem != item)
-                    {
-                        lv.SelectedItem = item;
-                    }
-                    break;
-                }
-            }
-
-            if (!contains && lv.SelectedItem != null)
-            {
-                lv.SelectedItem = null;
-            }
+            ViewModel.SelectedService = item;
         }
     }
 }

@@ -24,6 +24,9 @@ public partial class ServiceGroupViewModel : ObservableObject
     [ObservableProperty]
     public partial GroupingMode Mode { get; set; } = GroupingMode.ByServiceType;
 
+    [ObservableProperty]
+    public partial bool IsExpanded { get; set; } = true;
+
     public ObservableCollection<DiscoveredServiceViewModel> Services { get; } = [];
 
     public int Count => Services.Count;
