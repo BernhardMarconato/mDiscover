@@ -132,7 +132,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             _activeBrowseCancels[key] = (nint)pCancel;
 
             var dnsStatus = PInvoke.DnsServiceBrowse(in *pReq, ref *pCancel);
-            if (dnsStatus != (int)WIN32_ERROR.NO_ERROR && dnsStatus != PInvoke.DNS_REQUEST_PENDING)
+            if (dnsStatus is not (int)WIN32_ERROR.NO_ERROR and not PInvoke.DNS_REQUEST_PENDING)
             {
                 var hr = PInvoke.HRESULT_FROM_WIN32((WIN32_ERROR)dnsStatus);
                 hr.ThrowOnFailure();
@@ -178,7 +178,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             _activeBrowseCancels[cleanType] = (nint)pCancel;
 
             var dnsStatus = PInvoke.DnsServiceBrowse(in *pReq, ref *pCancel);
-            if (dnsStatus != (int)WIN32_ERROR.NO_ERROR && dnsStatus != PInvoke.DNS_REQUEST_PENDING)
+            if (dnsStatus is not (int)WIN32_ERROR.NO_ERROR and not PInvoke.DNS_REQUEST_PENDING)
             {
                 var hr = PInvoke.HRESULT_FROM_WIN32((WIN32_ERROR)dnsStatus);
                 hr.ThrowOnFailure();
@@ -536,7 +536,7 @@ public class Win32DnsSdProvider : IDnsSdDiscoveryProvider
             ScheduleResolveTimeout(fullInstancePath, cts.Token);
 
             var dnsStatus = PInvoke.DnsServiceResolve(in *pReq, ref *pCancel);
-            if (dnsStatus != (int)WIN32_ERROR.NO_ERROR && dnsStatus != PInvoke.DNS_REQUEST_PENDING)
+            if (dnsStatus is not (int)WIN32_ERROR.NO_ERROR and not PInvoke.DNS_REQUEST_PENDING)
             {
                 var hr = PInvoke.HRESULT_FROM_WIN32((WIN32_ERROR)dnsStatus);
                 try

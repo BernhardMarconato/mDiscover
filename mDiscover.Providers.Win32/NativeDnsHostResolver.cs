@@ -54,12 +54,12 @@ internal static class NativeDnsHostResolver
             return new HostResolutionResult([], [], ResolutionFailureReason.Timeout, null);
         }
 
-        if (hrA != WIN32_ERROR.NO_ERROR && hrA != (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
+        if (hrA is not WIN32_ERROR.NO_ERROR and not (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
         {
             return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, hrA.ToFormattedString());
         }
 
-        if (hrAAAA != WIN32_ERROR.NO_ERROR && hrAAAA != (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
+        if (hrAAAA is not WIN32_ERROR.NO_ERROR and not (WIN32_ERROR)PInvoke.DNS_INFO_NO_RECORDS)
         {
             return new HostResolutionResult([], [], ResolutionFailureReason.DnsQueryFailed, hrAAAA.ToFormattedString());
         }

@@ -43,7 +43,7 @@ public static class IPAddressExtensions
     /// </summary>
     public static bool IsValidIPv4(uint rawAddress)
     {
-        return rawAddress != 0 && rawAddress != uint.MaxValue;
+        return rawAddress is not 0 and not uint.MaxValue;
     }
 
     /// <summary>

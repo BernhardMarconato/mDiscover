@@ -164,9 +164,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (e.PropertyName != null)
             {
                 OnPropertyChanged(e.PropertyName);
-                if (e.PropertyName == nameof(DiscoveredServiceRegistry.IsNoSearchResults) ||
-                    e.PropertyName == nameof(DiscoveredServiceRegistry.HasAnyDiscoveredServices) ||
-                    e.PropertyName == nameof(DiscoveredServiceRegistry.IsInitialDiscoveryLoading))
+                if (e.PropertyName is (nameof(DiscoveredServiceRegistry.IsNoSearchResults)) or
+                    (nameof(DiscoveredServiceRegistry.HasAnyDiscoveredServices)) or
+                    (nameof(DiscoveredServiceRegistry.IsInitialDiscoveryLoading)))
                 {
                     OnPropertyChanged(nameof(HasNoFilteredResults));
                     OnPropertyChanged(nameof(HasZeroInstances));

@@ -1,4 +1,4 @@
-# EditorConfig for mDiscover (.NET 10 / C# 13+ / WinUI 3)
+# EditorConfig for mDiscover
 # Aligned with dotnet/runtime & dotnet/roslyn standard repository structure
 root = true
 
@@ -26,41 +26,44 @@ indent_size = 2
 [*.cs]
 
 # Var preferences
-csharp_style_var_for_built_in_types = false:suggestion
-csharp_style_var_when_type_is_apparent = true:suggestion
-csharp_style_var_elsewhere = true:suggestion
+csharp_style_var_for_built_in_types = true:silent
+csharp_style_var_when_type_is_apparent = true:silent
+csharp_style_var_elsewhere = true:silent
+
+# Braces (allow single-line if/return without braces)
+csharp_prefer_braces = when_multiline:none
 
 # Expression-bodied members
-csharp_style_expression_bodied_methods = when_on_single_line:suggestion
-csharp_style_expression_bodied_constructors = when_on_single_line:suggestion
-csharp_style_expression_bodied_operators = when_on_single_line:suggestion
-csharp_style_expression_bodied_properties = true:suggestion
-csharp_style_expression_bodied_indexers = true:suggestion
-csharp_style_expression_bodied_accessors = true:suggestion
-csharp_style_expression_bodied_lambdas = true:suggestion
-csharp_style_expression_bodied_local_functions = when_on_single_line:suggestion
+csharp_style_expression_bodied_methods = when_on_single_line:silent
+csharp_style_expression_bodied_constructors = when_on_single_line:silent
+csharp_style_expression_bodied_operators = when_on_single_line:silent
+csharp_style_expression_bodied_properties = true:silent
+csharp_style_expression_bodied_indexers = true:silent
+csharp_style_expression_bodied_accessors = true:silent
+csharp_style_expression_bodied_lambdas = true:silent
+csharp_style_expression_bodied_local_functions = when_on_single_line:silent
 
 # Pattern matching
-csharp_style_pattern_matching_over_is_with_cast_check = true:suggestion
-csharp_style_pattern_matching_over_as_with_null_check = true:suggestion
-csharp_style_prefer_pattern_matching = true:suggestion
-csharp_style_prefer_switch_expression = true:suggestion
+csharp_style_pattern_matching_over_is_with_cast_check = true:silent
+csharp_style_pattern_matching_over_as_with_null_check = true:silent
+csharp_style_prefer_pattern_matching = true:warning
+csharp_style_prefer_switch_expression = true:silent
 
 # Null checking preferences
-csharp_style_throw_expression = true:suggestion
-csharp_style_conditional_delegate_call = true:suggestion
-csharp_style_null_propagation = true:suggestion
+csharp_style_throw_expression = true:silent
+csharp_style_conditional_delegate_call = true:silent
+csharp_style_null_propagation = true:silent
 
 # Code structure & modern language features
-csharp_style_namespace_declarations = file_scoped:suggestion
+csharp_style_namespace_declarations = file_scoped:silent
 csharp_style_prefer_simple_using_statement = true:warning
-csharp_style_prefer_range_operator = true:suggestion
-csharp_style_prefer_index_operator = true:suggestion
-csharp_style_prefer_null_check_over_type_check = true:suggestion
-csharp_style_inlined_variable_declaration = true:suggestion
-csharp_style_prefer_tuple_swap = true:suggestion
-csharp_style_prefer_readonly_struct = true:suggestion
-csharp_style_prefer_readonly_struct_member = true:suggestion
+csharp_style_prefer_range_operator = true:silent
+csharp_style_prefer_index_operator = true:silent
+csharp_style_prefer_null_check_over_type_check = true:silent
+csharp_style_inlined_variable_declaration = true:silent
+csharp_style_prefer_tuple_swap = true:silent
+csharp_style_prefer_readonly_struct = true:silent
+csharp_style_prefer_readonly_struct_member = true:silent
 
 #### C# Formatting Rules ####
 
@@ -172,6 +175,7 @@ dotnet_diagnostic.IDE1006.severity = warning
 
 # Unused code & code quality
 dotnet_diagnostic.IDE0005.severity = warning    # Using directive is unnecessary
+dotnet_diagnostic.IDE0011.severity = none
 dotnet_diagnostic.IDE0051.severity = suggestion # Remove unused private members (preserves XAML event handlers)
 dotnet_diagnostic.IDE0052.severity = suggestion # Remove unread private members
 dotnet_diagnostic.IDE0059.severity = warning    # Unnecessary assignment of a value
