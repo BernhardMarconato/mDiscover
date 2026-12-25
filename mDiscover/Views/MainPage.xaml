@@ -161,17 +161,23 @@
                             Content="{x:Bind strings:Resources.Discovery_ClearFilterAction}" />
                     </StackPanel>
 
-                    <!--  Groups & Items List  -->
+                    <!--  Virtualized Groups & Items List (Nested ItemsRepeaters + Native Expander)  -->
                     <ScrollViewer Visibility="{x:Bind ViewModel.HasDiscoveredItems, Mode=OneWay, Converter={StaticResource BoolToVisConverter}}">
-                        <ItemsControl Margin="12" ItemsSource="{x:Bind ViewModel.GroupedServices}">
-                            <ItemsControl.ItemTemplate>
+                        <ItemsRepeater
+                            x:Name="GroupedServicesRepeater"
+                            Margin="12"
+                            ItemsSource="{x:Bind ViewModel.GroupedServices}">
+                            <ItemsRepeater.Layout>
+                                <StackLayout Orientation="Vertical" Spacing="6" />
+                            </ItemsRepeater.Layout>
+                            <ItemsRepeater.ItemTemplate>
                                 <DataTemplate x:DataType="vm:ServiceGroupViewModel">
                                     <Expander
-                                        Margin="0,0,0,6"
                                         Padding="0"
                                         HorizontalAlignment="Stretch"
                                         HorizontalContentAlignment="Stretch"
-                                        IsExpanded="True">
+                                        AutomationProperties.Name="{x:Bind Title, Mode=OneWay}"
+                                        IsExpanded="{x:Bind IsExpanded, Mode=TwoWay}">
                                         <!--  Group Header  -->
                                         <Expander.Header>
                                             <Grid VerticalAlignment="Center" ColumnSpacing="16">
@@ -209,29 +215,50 @@
                                                         ToolTipService.ToolTip="{x:Bind Subtitle, Mode=OneWay}" />
                                                 </Grid>
                                                 <InfoBadge Grid.Column="2" Value="{x:Bind Count, Mode=OneWay}" />
-
                                             </Grid>
                                         </Expander.Header>
 
-                                        <!--  Group Child Items (Modular ServiceCardControl)  -->
-                                        <ListView
-                                            Margin="0"
-                                            Padding="0"
-                                            ItemsSource="{x:Bind Services}"
-                                            Loaded="OnServiceListViewLoaded"
-                                            SelectionChanged="OnServiceListViewSelectionChanged"
-                                            SelectionMode="Single"
-                                            Unloaded="OnServiceListViewUnloaded">
-                                            <ListView.ItemTemplate>
+                                        <!--  Virtualized Group Child Items (Inner ItemsRepeater)  -->
+                                        <ItemsRepeater ItemsSource="{x:Bind Services}">
+                                            <ItemsRepeater.Layout>
+                                                <StackLayout Orientation="Vertical" />
+                                            </ItemsRepeater.Layout>
+                                            <ItemsRepeater.ItemTemplate>
                                                 <DataTemplate x:DataType="vm:DiscoveredServiceViewModel">
-                                                    <customControls:ServiceCardControl ViewModel="{x:Bind}" />
+                                                    <Button
+                                                        Margin="4,2"
+                                                        Padding="0"
+                                                        HorizontalAlignment="Stretch"
+                                                        HorizontalContentAlignment="Stretch"
+                                                        AutomationProperties.HelpText="{x:Bind ServiceType, Mode=OneWay}"
+                                                        AutomationProperties.Name="{x:Bind InstanceName, Mode=OneWay}"
+                                                        Background="{ThemeResource SubtleFillColorTransparentBrush}"
+                                                        BorderThickness="0"
+                                                        Click="OnServiceItemClick"
+                                                        CornerRadius="{ThemeResource ControlCornerRadius}">
+                                                        <Grid>
+                                                            <Border
+                                                                Background="{ThemeResource SubtleFillColorSecondaryBrush}"
+                                                                CornerRadius="{ThemeResource ControlCornerRadius}"
+                                                                Visibility="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToVisConverter}}" />
+                                                            <Border
+                                                                Width="3"
+                                                                Height="16"
+                                                                HorizontalAlignment="Left"
+                                                                VerticalAlignment="Center"
+                                                                Background="{ThemeResource AccentFillColorDefaultBrush}"
+                                                                CornerRadius="1.5"
+                                                                Visibility="{x:Bind IsSelected, Mode=OneWay, Converter={StaticResource BoolToVisConverter}}" />
+                                                            <customControls:ServiceCardControl Margin="12,0,8,0" ViewModel="{x:Bind}" />
+                                                        </Grid>
+                                                    </Button>
                                                 </DataTemplate>
-                                            </ListView.ItemTemplate>
-                                        </ListView>
+                                            </ItemsRepeater.ItemTemplate>
+                                        </ItemsRepeater>
                                     </Expander>
                                 </DataTemplate>
-                            </ItemsControl.ItemTemplate>
-                        </ItemsControl>
+                            </ItemsRepeater.ItemTemplate>
+                        </ItemsRepeater>
                     </ScrollViewer>
                 </Grid>
             </Grid>
